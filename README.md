@@ -4,7 +4,8 @@ Pure-PHP 8.3+ asynchronous MySQL client powered by [owner888/php-async](https://
 
 - Non-blocking TCP and STARTTLS over Fibers — no `ext-pdo_mysql` or `ext-mysqli` required.
 - Supports MySQL 8.x / 9.x `caching_sha2_password` (fast auth, TLS, and RSA-OAEP full auth) as well as `mysql_native_password`.
-- Native binary prepared statements (`COM_STMT_PREPARE` / `COM_STMT_EXECUTE` / `COM_STMT_CLOSE`) with automatic statement cleanup.
+- Native binary prepared statements (`COM_STMT_PREPARE` / `COM_STMT_EXECUTE` / `COM_STMT_CLOSE`) with per-connection LRU statement caching (`statementCacheSize`, default 64) and automatic re-prepare on `ER_NEED_REPREPARE` (1615).
+- Row-by-row streaming via `stream()` (`Generator`, O(1) memory) with automatic cleanup on early `break`.
 - Fiber-safe connection pool with backpressure (`Deferred` waiter queue), idle expiry, and automatic discarding of dirty connections.
 - Atomic `transaction()` helper bound to an exclusive connection with automatic commit/rollback.
 - Shares the host's `Scheduler` (such as Revolt/Workerman) automatically via `owner888/php-async`.
@@ -48,6 +49,14 @@ $db->transaction(static function ($tx): void {
     $tx->query('UPDATE accounts SET balance = balance - ? WHERE id = ?', [50, 1]);
     $tx->query('UPDATE accounts SET balance = balance + ? WHERE id = ?', [50, 2]);
 });
+```
+
+### Streaming Large Result Sets
+
+```php
+foreach ($db->stream('SELECT id, body FROM messages WHERE mailbox_id = ?', [1]) as $row) {
+    // O(1) memory — rows are decoded one packet at a time.
+}
 ```
 
 ## Development

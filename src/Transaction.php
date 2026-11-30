@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Owner888\Mysql;
 
+use Generator;
 use Owner888\Async\AbortSignal;
 
 /** Scoped handle bound to a single exclusive {@see Connection} for an active transaction. */
@@ -21,6 +22,16 @@ final class Transaction
     {
         $this->assertActive();
         return $this->connection->query($sql, $params, $timeout, $signal);
+    }
+
+    /**
+     * @param list<mixed> $params
+     * @return Generator<int, array<string, mixed>, mixed, void>
+     */
+    public function stream(string $sql, array $params = [], ?float $timeout = null, ?AbortSignal $signal = null): Generator
+    {
+        $this->assertActive();
+        yield from $this->connection->stream($sql, $params, $timeout, $signal);
     }
 
     /** @param list<mixed> $params @return array<string, mixed>|null */

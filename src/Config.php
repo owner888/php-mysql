@@ -19,12 +19,16 @@ final readonly class Config
         public float $readTimeout = 30.0,
         public int $poolSize = 16,
         public float $idleTimeout = 60.0,
+        public int $statementCacheSize = 64,
     ) {
         if ($port < 1 || $port > 65535) {
             throw new MysqlError("Invalid MySQL port: {$port}");
         }
         if ($poolSize < 1) {
             throw new MysqlError("Invalid MySQL pool size: {$poolSize}");
+        }
+        if ($statementCacheSize < 0) {
+            throw new MysqlError("Invalid MySQL statement cache size: {$statementCacheSize}");
         }
     }
 
@@ -62,6 +66,7 @@ final readonly class Config
             readTimeout: isset($query['timeout']) ? (float) $query['timeout'] : 30.0,
             poolSize: isset($query['pool']) ? (int) $query['pool'] : 16,
             idleTimeout: isset($query['idle_timeout']) ? (float) $query['idle_timeout'] : 60.0,
+            statementCacheSize: isset($query['stmt_cache']) ? (int) $query['stmt_cache'] : 64,
         );
     }
 }

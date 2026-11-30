@@ -173,4 +173,78 @@ final class IntegrationTest extends TestCase
             self::assertLessThan(0.6, $elapsed, "Expected concurrent execution, took {$elapsed}s");
         });
     }
+
+    public function testPreparedStatementLruCacheAndEviction(): void
+    {
+        $host = getenv('PHP_MYSQL_TEST_HOST') ?: '127.0.0.1';
+        $port = (int) (getenv('PHP_MYSQL_TEST_PORT') ?: 3306);
+        $user = getenv('PHP_MYSQL_TEST_USER') ?: 'root';
+        $pass = getenv('PHP_MYSQL_TEST_PASS');
+        $pass = $pass === false ? '' : $pass;
+
+        $smallCacheClient = new MysqlClient(new Config(
+            host: $host,
+            port: $port,
+            user: $user,
+            password: $pass,
+            poolSize: 1,
+            statementCacheSize: 2,
+        ));
+
+        try {
+            Async::run(static function () use ($smallCacheClient): void {
+                // Execute 3 distinct prepared SQLs on a single connection with cache size 2
+                self::assertSame(11, $smallCacheClient->fetchScalar('SELECT ? + 1', [10]));
+                self::assertSame(22, $smallCacheClient->fetchScalar('SELECT ? + 2', [20]));
+                // Re-hit the first SQL (refreshes LRU)
+                self::assertSame(12, $smallCacheClient->fetchScalar('SELECT ? + 1', [11]));
+                // Third distinct SQL evicts the least-recently-used statement (`SELECT ? + 2`)
+                self::assertSame(33, $smallCacheClient->fetchScalar('SELECT ? + 3', [30]));
+
+                $conn = $smallCacheClient->pool()->acquire();
+                try {
+                    self::assertSame(2, $conn->statementCacheCount());
+                } finally {
+                    $smallCacheClient->pool()->release($conn);
+                }
+
+                // Evicted SQL still works transparently (re-prepared on demand)
+                self::assertSame(25, $smallCacheClient->fetchScalar('SELECT ? + 2', [23]));
+            });
+        } finally {
+            $smallCacheClient->close();
+        }
+    }
+
+    public function testStreamingFullIterationAndEarlyBreakSafety(): void
+    {
+        $db = $this->client;
+
+        Async::run(static function () use ($db): void {
+            $sql = 'WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < ?) SELECT n FROM seq';
+
+            // 1. Full iteration streams all 200 rows and returns the connection cleanly to the pool
+            $count = 0;
+            $sum = 0;
+            foreach ($db->stream($sql, [200]) as $row) {
+                $count++;
+                $sum += (int) $row['n'];
+            }
+            self::assertSame(200, $count);
+            self::assertSame(20100, $sum);
+
+            // 2. Early break after 5 rows must safely discard the unread connection without corrupting the next query
+            $seen = [];
+            foreach ($db->stream($sql, [200]) as $row) {
+                $seen[] = (int) $row['n'];
+                if (count($seen) === 5) {
+                    break;
+                }
+            }
+            self::assertSame([1, 2, 3, 4, 5], $seen);
+
+            // Next query on the same client must return clean results
+            self::assertSame(42, $db->fetchScalar('SELECT ?', [42]));
+        });
+    }
 }

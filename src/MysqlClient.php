@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Owner888\Mysql;
 
 use Closure;
+use Generator;
 use Owner888\Async\AbortSignal;
 use Throwable;
 
@@ -54,6 +55,25 @@ final class MysqlClient
             static fn (Connection $conn): Result => $conn->query($sql, $params, $timeout, $signal),
             $signal,
         );
+    }
+
+    /**
+     * Stream rows one-by-one as a Generator (O(1) memory for large result sets).
+     * Borrows a connection for the lifetime of iteration and releases (or discards on early break) it automatically.
+     *
+     * @param list<mixed> $params
+     * @return Generator<int, array<string, mixed>, mixed, void>
+     */
+    public function stream(string $sql, array $params = [], ?float $timeout = null, ?AbortSignal $signal = null): Generator
+    {
+        $conn = $this->pool->acquire($signal);
+        try {
+            foreach ($conn->stream($sql, $params, $timeout, $signal) as $row) {
+                yield $row;
+            }
+        } finally {
+            $this->pool->release($conn);
+        }
     }
 
     /** @param list<mixed> $params */

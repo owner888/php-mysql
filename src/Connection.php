@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Owner888\Mysql;
 
+use Generator;
 use Owner888\Async\AbortSignal;
 use Owner888\Async\Socket;
 use Owner888\Async\SocketError;
@@ -26,6 +27,8 @@ final class Connection
     private bool $deprecateEof = false;
     private bool $inTransaction = false;
     private float $lastUsedAt;
+    /** @var array<string, array{id: int, numParams: int}> LRU cache: oldest first, most-recently-used last */
+    private array $statementCache = [];
 
     private function __construct(
         private readonly PacketStream $stream,
@@ -69,6 +72,101 @@ final class Connection
         return $params === []
             ? $this->queryText($sql, $timeout, $signal)
             : $this->queryPrepared($sql, $params, $timeout, $signal);
+    }
+
+    /**
+     * Stream rows one-by-one as a Generator (O(1) memory for large result sets).
+     *
+     * If the caller stops iterating early (break / exception), the connection is closed
+     * so unread row packets never corrupt subsequent queries.
+     *
+     * @param list<mixed> $params
+     * @return Generator<int, array<string, mixed>, mixed, void>
+     */
+    public function stream(string $sql, array $params = [], ?float $timeout = null, ?AbortSignal $signal = null): Generator
+    {
+        $t = $timeout ?? $this->config->readTimeout;
+        $binary = $params !== [];
+        $ephemeralStmtId = null;
+
+        if ($binary) {
+            [$stmtId, $numParams, $cached] = $this->prepareOrCached($sql, $t, $signal);
+            if (!$cached) {
+                $ephemeralStmtId = $stmtId;
+            }
+            if (count($params) !== $numParams) {
+                if ($ephemeralStmtId !== null) {
+                    $this->closeStatement($ephemeralStmtId, $t, $signal);
+                }
+                throw new MysqlError("Parameter count mismatch: expected {$numParams}, got " . count($params));
+            }
+            $this->stream->resetSequence();
+            $this->stream->writePacket(BinaryCodec::encodeExecute($stmtId, $params), $t, $signal);
+        } else {
+            $this->stream->resetSequence();
+            $this->stream->writePacket(chr(Capabilities::COM_QUERY) . $sql, $t, $signal);
+        }
+
+        $finished = false;
+        try {
+            $firstPacket = $this->stream->readPacket($t, $signal);
+            if ($firstPacket === '') {
+                throw new ProtocolError('Empty MySQL query response');
+            }
+            $firstByte = ord($firstPacket[0]);
+            if ($firstByte === 0xff) {
+                $finished = true;
+                throw $this->parseErrorPacket($firstPacket);
+            }
+            if ($firstByte === 0x00) {
+                $finished = true;
+                $this->lastUsedAt = microtime(true);
+                return;
+            }
+
+            $colCount = (new Buffer($firstPacket))->readLenEncInt();
+            $columns = [];
+            for ($i = 0; $i < $colCount; $i++) {
+                $columns[] = $this->parseColumnDefinition($this->stream->readPacket($t, $signal));
+            }
+            if (!$this->deprecateEof) {
+                $this->stream->readPacket($t, $signal);
+            }
+
+            while (true) {
+                $rowPacket = $this->stream->readPacket($t, $signal);
+                if ($rowPacket === '') {
+                    throw new ProtocolError('Empty MySQL row packet');
+                }
+                $tag = ord($rowPacket[0]);
+                if ($tag === 0xff) {
+                    $finished = true;
+                    throw $this->parseErrorPacket($rowPacket);
+                }
+                if ($tag === 0xfe && strlen($rowPacket) < 0xffffff) {
+                    $finished = true;
+                    $this->lastUsedAt = microtime(true);
+                    break;
+                }
+
+                yield $binary
+                    ? BinaryCodec::decodeRow($rowPacket, $columns)
+                    : $this->decodeTextRow($rowPacket, $columns);
+            }
+        } finally {
+            if (!$finished) {
+                // Unread row packets remain on the wire; discard this connection safely.
+                $this->stream->close();
+                $this->statementCache = [];
+            } elseif ($ephemeralStmtId !== null && $this->stream->isAlive()) {
+                $this->closeStatement($ephemeralStmtId, $t, $signal);
+            }
+        }
+    }
+
+    public function statementCacheCount(): int
+    {
+        return count($this->statementCache);
     }
 
     public function ping(?float $timeout = null, ?AbortSignal $signal = null): bool
@@ -130,6 +228,7 @@ final class Connection
             }
         }
         $this->inTransaction = false;
+        $this->statementCache = [];
         $this->stream->close();
     }
 
@@ -297,11 +396,51 @@ final class Connection
     private function queryPrepared(string $sql, array $params, ?float $timeout, ?AbortSignal $signal): Result
     {
         $t = $timeout ?? $this->config->readTimeout;
+        $reprepared = false;
 
-        // 1. COM_STMT_PREPARE
+        while (true) {
+            [$stmtId, $numParams, $cached] = $this->prepareOrCached($sql, $t, $signal);
+
+            try {
+                if (count($params) !== $numParams) {
+                    throw new MysqlError("Parameter count mismatch: expected {$numParams}, got " . count($params));
+                }
+                $this->stream->resetSequence();
+                $this->stream->writePacket(BinaryCodec::encodeExecute($stmtId, $params), $t, $signal);
+                $result = $this->readResultSet(true, $t, $signal);
+                $this->lastUsedAt = microtime(true);
+                return $result;
+            } catch (QueryError $e) {
+                // ER_NEED_REPREPARE (1615): table metadata changed; evict cached stmt and retry once.
+                if ($cached && !$reprepared && $e->errorCode === 1615) {
+                    unset($this->statementCache[$sql]);
+                    $this->closeStatement($stmtId, $t, $signal);
+                    $reprepared = true;
+                    continue;
+                }
+                throw $e;
+            } finally {
+                if (!$cached && $this->stream->isAlive()) {
+                    $this->closeStatement($stmtId, $t, $signal);
+                }
+            }
+        }
+    }
+
+    /** @return array{0: int, 1: int, 2: bool} [stmtId, numParams, cached] */
+    private function prepareOrCached(string $sql, float $timeout, ?AbortSignal $signal): array
+    {
+        if ($this->config->statementCacheSize > 0 && isset($this->statementCache[$sql])) {
+            $entry = $this->statementCache[$sql];
+            // Refresh LRU recency
+            unset($this->statementCache[$sql]);
+            $this->statementCache[$sql] = $entry;
+            return [$entry['id'], $entry['numParams'], true];
+        }
+
         $this->stream->resetSequence();
-        $this->stream->writePacket(chr(Capabilities::COM_STMT_PREPARE) . $sql, $t, $signal);
-        $prepPacket = $this->stream->readPacket($t, $signal);
+        $this->stream->writePacket(chr(Capabilities::COM_STMT_PREPARE) . $sql, $timeout, $signal);
+        $prepPacket = $this->stream->readPacket($timeout, $signal);
         if ($prepPacket === '') {
             throw new ProtocolError('Empty COM_STMT_PREPARE response');
         }
@@ -320,40 +459,46 @@ final class Connection
 
         if ($numParams > 0) {
             for ($i = 0; $i < $numParams; $i++) {
-                $this->stream->readPacket($t, $signal);
+                $this->stream->readPacket($timeout, $signal);
             }
             if (!$this->deprecateEof) {
-                $this->stream->readPacket($t, $signal);
+                $this->stream->readPacket($timeout, $signal);
             }
         }
         if ($numColumns > 0) {
             for ($i = 0; $i < $numColumns; $i++) {
-                $this->stream->readPacket($t, $signal);
+                $this->stream->readPacket($timeout, $signal);
             }
             if (!$this->deprecateEof) {
-                $this->stream->readPacket($t, $signal);
+                $this->stream->readPacket($timeout, $signal);
             }
         }
 
-        // 2. COM_STMT_EXECUTE & always COM_STMT_CLOSE
+        if ($this->config->statementCacheSize > 0) {
+            while (count($this->statementCache) >= $this->config->statementCacheSize) {
+                $oldestKey = array_key_first($this->statementCache);
+                $oldest = $this->statementCache[$oldestKey];
+                unset($this->statementCache[$oldestKey]);
+                $this->closeStatement($oldest['id'], $timeout, $signal);
+            }
+            $this->statementCache[$sql] = ['id' => $stmtId, 'numParams' => $numParams];
+            return [$stmtId, $numParams, true];
+        }
+
+        return [$stmtId, $numParams, false];
+    }
+
+    private function closeStatement(int $stmtId, float $timeout, ?AbortSignal $signal): void
+    {
+        if (!$this->stream->isAlive()) {
+            return;
+        }
         try {
-            if (count($params) !== $numParams) {
-                throw new MysqlError("Parameter count mismatch: expected {$numParams}, got " . count($params));
-            }
             $this->stream->resetSequence();
-            $this->stream->writePacket(BinaryCodec::encodeExecute($stmtId, $params), $t, $signal);
-            $result = $this->readResultSet(true, $t, $signal);
-            $this->lastUsedAt = microtime(true);
-            return $result;
-        } finally {
-            if ($this->stream->isAlive()) {
-                try {
-                    $this->stream->resetSequence();
-                    $this->stream->writePacket(chr(Capabilities::COM_STMT_CLOSE) . pack('V', $stmtId), $t, $signal);
-                } catch (Throwable) {
-                    $this->stream->close();
-                }
-            }
+            $this->stream->writePacket(chr(Capabilities::COM_STMT_CLOSE) . pack('V', $stmtId), $timeout, $signal);
+        } catch (Throwable) {
+            $this->stream->close();
+            $this->statementCache = [];
         }
     }
 
