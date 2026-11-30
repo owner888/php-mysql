@@ -54,6 +54,11 @@ final class Connection
         $conn = new self(new PacketStream($socket), $config);
         try {
             $conn->handshake($signal);
+            foreach ($config->initCommands as $sql) {
+                if ($sql !== '') {
+                    $conn->queryText($sql, $config->connectTimeout, $signal);
+                }
+            }
         } catch (Throwable $e) {
             $conn->close();
             throw $e;

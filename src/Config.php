@@ -7,6 +7,9 @@ namespace Owner888\Mysql;
 /** Immutable connection and pool configuration for MySQL. */
 final readonly class Config
 {
+    /**
+     * @param list<string> $initCommands SQL statements run once on every newly established connection
+     */
     public function __construct(
         public string $host = '127.0.0.1',
         public int $port = 3306,
@@ -20,6 +23,7 @@ final readonly class Config
         public int $poolSize = 16,
         public float $idleTimeout = 60.0,
         public int $statementCacheSize = 64,
+        public array $initCommands = [],
     ) {
         if ($port < 1 || $port > 65535) {
             throw new MysqlError("Invalid MySQL port: {$port}");

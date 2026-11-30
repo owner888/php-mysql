@@ -247,4 +247,30 @@ final class IntegrationTest extends TestCase
             self::assertSame(42, $db->fetchScalar('SELECT ?', [42]));
         });
     }
+
+    public function testInitCommandsRunOnNewConnections(): void
+    {
+        $host = getenv('PHP_MYSQL_TEST_HOST') ?: '127.0.0.1';
+        $port = (int) (getenv('PHP_MYSQL_TEST_PORT') ?: 3306);
+        $user = getenv('PHP_MYSQL_TEST_USER') ?: 'root';
+        $pass = getenv('PHP_MYSQL_TEST_PASS');
+        $pass = $pass === false ? '' : $pass;
+
+        $client = new MysqlClient(new Config(
+            host: $host,
+            port: $port,
+            user: $user,
+            password: $pass,
+            poolSize: 1,
+            initCommands: ["SET time_zone = '+00:00'"],
+        ));
+
+        try {
+            Async::run(static function () use ($client): void {
+                self::assertSame('+00:00', $client->fetchScalar('SELECT @@session.time_zone'));
+            });
+        } finally {
+            $client->close();
+        }
+    }
 }
