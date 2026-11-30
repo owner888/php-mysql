@@ -1,0 +1,36 @@
+{
+    "name": "owner888/php-mysql",
+    "description": "Pure-PHP asynchronous MySQL client (caching_sha2_password, prepared statements, transactions, Fiber connection pool), powered by owner888/php-async.",
+    "type": "library",
+    "keywords": ["mysql", "async", "fiber", "sql", "pool", "non-blocking", "prepared-statements"],
+    "license": "MIT",
+    "authors": [
+        {
+            "name": "owner888",
+            "homepage": "https://github.com/owner888"
+        }
+    ],
+    "require": {
+        "php": ">=8.3",
+        "owner888/php-async": "^1.0"
+    },
+    "require-dev": {
+        "phpunit/phpunit": "^11.0 || ^12.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "Owner888\\Mysql\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Owner888\\Mysql\\Test\\": "tests/"
+        }
+    },
+    "scripts": {
+        "test": "phpunit"
+    },
+    "config": {
+        "sort-packages": true
+    }
+}
